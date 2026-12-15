@@ -57,6 +57,7 @@ import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.runBlocking
+import kotlin.math.abs
 
 const val SLEEP_TIMER_WAKE_UP_EXPIRATION = 120000L // 2m
 const val PLAYER_CAST = "cast-player"
@@ -73,6 +74,15 @@ class PlayerNotificationService : MediaBrowserServiceCompat() {
     var isUnmeteredNetwork = false
     var hasNetworkConnectivity = false // Not 100% reliable has internet
     var isSwitchingPlayer = false // Used when switching between cast player and exoplayer
+
+    // Resuming after at least this long checks the server for a newer position first
+    private const val RESUME_PROGRESS_CHECK_AFTER_MS = 30_000L
+    // Server progress counts as newer when saved this long after this device last set the position
+    private const val SERVER_PROGRESS_NEWER_BY_MS = 10_000L
+    // Ignore server positions this close to the player's
+    private const val RESUME_POSITION_TOLERANCE_MS = 5_000L
+    // Resume anyway if the server progress request hasn't called back by then (its own timeout is 3 s)
+    private const val RESUME_PROGRESS_CHECK_TIMEOUT_MS = 5_000L
   }
 
   private val tag = "PlayerNotificationServ"
@@ -141,6 +151,12 @@ class PlayerNotificationService : MediaBrowserServiceCompat() {
   private var isRestoringLastPlayedBook = false
   private var restoreLastPlayedBookPlayWhenReady = false
   private var restoringLastPlayedBookSessionId: String? = null
+
+  // Resuming from a newer server position: last time this device set the playback position
+  // (prepare, seek or pause), and whether a resume is waiting on the server progress check
+  private var lastDevicePositionChangeMs = 0L
+  private var isCheckingResumeProgress = false
+  private var resumeProgressCheckId = 0
 
   // The following are used for the shake detection
   private var isShakeSensorRegistered: Boolean = false
@@ -696,6 +712,7 @@ class PlayerNotificationService : MediaBrowserServiceCompat() {
       )
       currentPlayer.playWhenReady = playWhenReady
       currentPlayer.setPlaybackSpeed(playbackRateToUse)
+      markDevicePositionChange()
 
       currentPlayer.prepare()
     } else if (castPlayer != null) {
@@ -1203,8 +1220,75 @@ class PlayerNotificationService : MediaBrowserServiceCompat() {
       Log.d(tag, "Already playing")
       return
     }
+    if (isCheckingResumeProgress) {
+      Log.d(tag, "play: Already checking server progress before resuming")
+      return
+    }
+    if (resumeFromNewerServerProgress()) return
+    startPlayback()
+  }
+
+  private fun startPlayback() {
     currentPlayer.volume = 1F
     currentPlayer.play()
+  }
+
+  /** Call when this device sets the playback position: prepare, seek or pause. */
+  fun markDevicePositionChange() {
+    lastDevicePositionChangeMs = System.currentTimeMillis()
+  }
+
+  /**
+   * Before resuming a book that has been paused for a while, fetch the server progress and seek to
+   * it when another device or app saved a newer position in the meantime (e.g. reading along in
+   * Storyteller, synced by BookBridge). Without this a book left paused in the app resumes from
+   * where this device last had it, and that older position then overwrites the server.
+   * Playback starts when the check finishes; if the server doesn't answer (3 s timeout) it starts as before.
+   *
+   * @return true if the check was started and will start playback itself
+   */
+  private fun resumeFromNewerServerProgress(): Boolean {
+    val session = currentPlaybackSession ?: return false
+    val sinceMs = lastDevicePositionChangeMs
+    if (sinceMs <= 0L || System.currentTimeMillis() - sinceMs < RESUME_PROGRESS_CHECK_AFTER_MS) return false
+    val libraryItemId = session.libraryItemId?.takeIf { it.isNotEmpty() } ?: return false
+    if (!DeviceManager.checkConnectivity(ctx)) return false
+    val serverConnectionConfig =
+            (if (session.isLocal) DeviceManager.getServerConnectionConfig(session.serverConnectionConfigId)
+            else DeviceManager.serverConnectionConfig) ?: return false
+
+    isCheckingResumeProgress = true
+    val checkId = ++resumeProgressCheckId
+    // Never leave play blocked if the request doesn't call back
+    Handler(Looper.getMainLooper()).postDelayed({
+      if (isCheckingResumeProgress && resumeProgressCheckId == checkId) {
+        Log.w(tag, "resumeFromNewerServerProgress: No answer from server, resuming")
+        isCheckingResumeProgress = false
+        if (currentPlaybackSession?.id == session.id && !currentPlayer.isPlaying) startPlayback()
+      }
+    }, RESUME_PROGRESS_CHECK_TIMEOUT_MS)
+    apiHandler.getMediaProgress(libraryItemId, session.episodeId, serverConnectionConfig) { serverProgress ->
+      Handler(Looper.getMainLooper()).post {
+        if (!isCheckingResumeProgress || resumeProgressCheckId != checkId) return@post // timed out
+        isCheckingResumeProgress = false
+        if (currentPlaybackSession?.id != session.id || currentPlayer.isPlaying) return@post
+
+        if (serverProgress != null && !serverProgress.isFinished &&
+                        serverProgress.lastUpdate > sinceMs + SERVER_PROGRESS_NEWER_BY_MS
+        ) {
+          val serverTimeMs = (serverProgress.currentTime * 1000).toLong()
+          if (abs(serverTimeMs - getCurrentTime()) > RESUME_POSITION_TOLERANCE_MS) {
+            AbsLogger.info(
+                    "PlayerNotificationService",
+                    "resumeFromNewerServerProgress: Server progress for \"${session.displayTitle}\" is newer (server lastUpdate=${serverProgress.lastUpdate}, device position set $sinceMs). Seeking from ${getCurrentTime() / 1000.0}s to ${serverProgress.currentTime}s"
+            )
+            seekPlayer(serverTimeMs)
+          }
+        }
+        startPlayback()
+      }
+    }
+    return true
   }
 
   fun pause() {
@@ -1231,6 +1315,7 @@ class PlayerNotificationService : MediaBrowserServiceCompat() {
       Log.w(tag, "seekPlayer invalid time $timeToSeek - setting to MAX - 2000")
       timeToSeek = getDuration() - 2000L
     }
+    markDevicePositionChange()
 
     if (currentPlayer.mediaItemCount > 1) {
       currentPlaybackSession?.currentTime = timeToSeek / 1000.0
